@@ -1,0 +1,214 @@
+cd /mnt/lustre/groups/CBBI0818/TZ/data
+
+cat > gwas_qc_gcta_fixed.pbs << 'ENDOFFILE'
+#!/bin/bash
+#PBS -N gwas_qc_gcta
+#PBS -l select=1:ncpus=8:mem=64GB
+#PBS -l walltime=08:00:00
+#PBS -q serial
+#PBS -P CBBI0818
+#PBS -o /mnt/lustre/groups/CBBI0818/TZ/data/logs/qc_gcta_${PBS_JOBID}.out
+#PBS -e /mnt/lustre/groups/CBBI0818/TZ/data/logs/qc_gcta_${PBS_JOBID}.err
+#PBS -m abe
+#PBS -M ekabongo@student.sun.ac.za
+
+cd /mnt/lustre/groups/CBBI0818/TZ/data
+
+mkdir -p logs
+mkdir -p qc_results/gcta
+
+module purge
+module load chpc/BIOMODULES
+module load plink/1.9
+module load R/4.2.0
+module load gcta/1.94
+
+echo "=========================================="
+echo "Job QC + GCTA GWAS"
+echo "Date: $(date)"
+echo "Job ID: $PBS_JOBID"
+echo "Noeud: $(hostname)"
+echo "=========================================="
+
+############################################
+# 1. Vérifier QC déjà fait
+############################################
+
+if [ ! -f "/mnt/lustre/groups/CBBI0818/TZ/data/qc_results/step5_final/qc_final.bed" ]; then
+    echo "ERREUR: QC non trouvé!"
+    echo "Veuillez d'abord exécuter le QC"
+    exit 1
+else
+    echo "QC déjà fait, utilisation fichiers existants"
+    echo "Échantillons: $(wc -l < qc_results/step5_final/qc_final.fam)"
+    echo "SNPs: $(wc -l < qc_results/step5_final/qc_final.bim)"
+fi
+
+############################################
+# 2. Préparer fichiers pour GCTA
+############################################
+
+echo ""
+echo "=========================================="
+echo "Préparation fichiers GCTA"
+echo "=========================================="
+
+QC_PREFIX="qc_results/step5_final/qc_final"
+GCTA_DIR="qc_results/gcta"
+
+echo "Création fichier phénotype..."
+awk '{print $1, $2, $6}' ${QC_PREFIX}.fam > ${GCTA_DIR}/gcta_pheno.txt
+
+echo "Création fichier covariables..."
+if [ -f "qc_results/step5_final/covariates.txt" ]; then
+    tail -n +2 qc_results/step5_final/covariates.txt > ${GCTA_DIR}/gcta_covars.txt
+else
+    echo "ATTENTION: covariates.txt non trouvé"
+    awk '{print $1, $2, $5}' ${QC_PREFIX}.fam > ${GCTA_DIR}/gcta_covars.txt
+fi
+
+echo "Fichiers préparés:"
+wc -l ${GCTA_DIR}/gcta_pheno.txt
+wc -l ${GCTA_DIR}/gcta_covars.txt
+
+############################################
+# 3. LD Pruning pour GRM
+############################################
+
+echo ""
+echo "=========================================="
+echo "LD Pruning pour GRM"
+echo "=========================================="
+
+plink --bfile ${QC_PREFIX} \
+      --indep-pairwise 50 5 0.2 \
+      --maf 0.05 \
+      --out ${GCTA_DIR}/gcta_ld_pruned \
+      --threads 8 \
+      --memory 60000 \
+      --allow-no-sex
+
+if [ $? -ne 0 ]; then
+    echo "ERREUR: LD pruning échoué!"
+    exit 1
+fi
+
+plink --bfile ${QC_PREFIX} \
+      --extract ${GCTA_DIR}/gcta_ld_pruned.prune.in \
+      --make-bed \
+      --out ${GCTA_DIR}/gcta_pruned \
+      --threads 8 \
+      --memory 60000 \
+      --allow-no-sex
+
+SNP_COUNT=$(wc -l < ${GCTA_DIR}/gcta_ld_pruned.prune.in)
+echo "SNPs LD-pruned: $SNP_COUNT"
+
+############################################
+# 4. Créer GRM avec GCTA
+############################################
+
+echo ""
+echo "=========================================="
+echo "Création GRM avec GCTA"
+echo "=========================================="
+
+gcta64 --bfile ${GCTA_DIR}/gcta_pruned \
+       --make-grm \
+       --out ${GCTA_DIR}/gcta_grm \
+       --thread-num 8
+
+if [ $? -ne 0 ]; then
+    echo "ERREUR: Création GRM échouée!"
+    exit 1
+fi
+
+echo ""
+echo "Fichiers GRM créés:"
+ls -lh ${GCTA_DIR}/gcta_grm.grm.*
+
+if [ ! -f "${GCTA_DIR}/gcta_grm.grm.id" ]; then
+    echo "ERREUR: gcta_grm.grm.id non créé!"
+    exit 1
+fi
+
+############################################
+# 5. GCTA MLMA - GWAS
+############################################
+
+echo ""
+echo "=========================================="
+echo "Lancement GCTA MLMA (GWAS)"
+echo "=========================================="
+
+gcta64 --mlma \
+       --bfile ${QC_PREFIX} \
+       --grm ${GCTA_DIR}/gcta_grm \
+       --pheno ${GCTA_DIR}/gcta_pheno.txt \
+       --covar ${GCTA_DIR}/gcta_covars.txt \
+       --out ${GCTA_DIR}/gcta_mlma_results \
+       --thread-num 8
+
+if [ $? -ne 0 ]; then
+    echo "ERREUR: GCTA MLMA échoué!"
+    exit 1
+fi
+
+echo ""
+echo "GCTA MLMA terminé avec succès!"
+echo "Résultats: ${GCTA_DIR}/gcta_mlma_results.mlma"
+
+if [ -f "${GCTA_DIR}/gcta_mlma_results.mlma" ]; then
+    echo ""
+    echo "Statistiques GWAS:"
+    echo "Total SNPs testés: $(tail -n +2 ${GCTA_DIR}/gcta_mlma_results.mlma | wc -l)"
+    echo ""
+    echo "Top 10 associations:"
+    head -1 ${GCTA_DIR}/gcta_mlma_results.mlma
+    tail -n +2 ${GCTA_DIR}/gcta_mlma_results.mlma | sort -g -k9 | head -10
+fi
+
+############################################
+# 6. Calcul Lambda GC simple
+############################################
+
+echo ""
+echo "=========================================="
+echo "Calcul Lambda GC"
+echo "=========================================="
+
+if command -v Rscript &> /dev/null; then
+    Rscript -e "
+    d <- read.table('${GCTA_DIR}/gcta_mlma_results.mlma', header=TRUE)
+    chi2 <- qchisq(d\$p, df=1, lower.tail=FALSE)
+    lambda <- median(chi2, na.rm=TRUE) / qchisq(0.5, df=1)
+    cat('Lambda GC:', lambda, '\n')
+    if (lambda > 1.1) cat('ATTENTION: Lambda > 1.1, inflation possible!\n')
+    if (lambda < 0.9) cat('ATTENTION: Lambda < 0.9, deflation possible!\n')
+    if (lambda >= 0.9 && lambda <= 1.1) cat('Lambda acceptable (0.9-1.1)\n')
+    " 2>/dev/null
+fi
+
+############################################
+# Résumé final
+############################################
+
+echo ""
+echo "=========================================="
+echo "ANALYSE TERMINÉE"
+echo "Date fin: $(date)"
+echo "=========================================="
+echo ""
+echo "FICHIERS GÉNÉRÉS:"
+echo "  - ${GCTA_DIR}/gcta_grm.grm.* (GRM)"
+echo "  - ${GCTA_DIR}/gcta_mlma_results.mlma (GWAS)"
+echo "  - ${GCTA_DIR}/gcta_mlma_results.log (Log)"
+echo ""
+echo "Pour voir top hits:"
+echo "  tail -n +2 ${GCTA_DIR}/gcta_mlma_results.mlma | sort -g -k9 | head -20"
+echo ""
+echo "=========================================="
+ENDOFFILE
+
+echo "✓ Fichier créé: gwas_qc_gcta_fixed.pbs"
+ls -lh gwas_qc_gcta_fixed.pbs
